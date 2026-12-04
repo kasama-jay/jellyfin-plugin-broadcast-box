@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.0.7.0",
+        "changelog": "Burn the selected Jellyfin Item view text subtitle into the broadcast.",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/kasama-jay/jellyfin-plugin-broadcast-box/releases/download/v0.0.7/jellyfin-plugin-broadcast-box-0.0.7.zip",
+        "checksum": "FF6616D696191ED0DFA12E71725D9072",
+        "timestamp": "2026-12-04T22:04:38Z"
+      },
+      {
         "version": "0.0.6.0",
         "changelog": "Pause and resume the source while keeping the WHIP publisher connected.",
         "targetAbi": "12.0.0.0",
