@@ -2,7 +2,7 @@
 
 A private Jellyfin 12 plugin for publishing selected local Jellyfin media to [Broadcast Box](https://github.com/Glimesh/broadcast-box) over FFmpeg WHIP.
 
-The implementation plan is in [PLAN.md](PLAN.md). Version 0.0.1 provides an administrator-only dashboard for configuring Broadcast Box, validating the configured Jellyfin FFmpeg binary, and starting/stopping one publisher process.
+The implementation plan is in [PLAN.md](PLAN.md). Administrators configure the WHIP endpoint in the plugin settings and control a broadcast from a video's **More → Broadcast** menu.
 
 ## Requirements
 
@@ -25,7 +25,7 @@ ffmpeg -hide_banner -encoders | grep -E 'libx264|libopus'
 ```sh
 dotnet restore
 dotnet build --configuration Release
-dotnet test --configuration Release
+dotnet run --configuration Release --project tests/MediaFeedSmokeTest.csproj
 ```
 
 ## Install through Jellyfin
@@ -55,13 +55,13 @@ install -m 0644 ./dist/Jellyfin.Plugin.BroadcastBox.dll ./dist/meta.json /var/li
 
 The local manifest is [`meta.json`](meta.json): it declares the plugin GUID, version, Jellyfin 12 ABI (`12.0.0.0`), and assembly. [`build.yaml`](build.yaml) is the source metadata for eventual Jellyfin plugin-repository/catalog packaging; it is not needed for manual installation.
 
-After restart, open Dashboard → Plugins → Broadcast Box. Configure the WHIP URL, publisher token, and stream key. Confirm the capability check is ready, then enter the Jellyfin item UUID (available in the item URL) and start the broadcast.
+After restart, configure the WHIP URL in Dashboard → Plugins → Broadcast Box. Use **Play** from the video's broadcast controls, then open the viewer link. **Pause** repeats the last frame with silent audio while the same publisher stays connected. **Resume** picks up the source where it paused. **Stop** ends the broadcast, including while paused.
 
 ## Security and limitations
 
 - Controls require Jellyfin's `RequiresElevation` policy.
-- The token is never returned by status APIs or included in captured FFmpeg diagnostics; it remains part of Jellyfin's administrator-controlled plugin configuration.
-- v0.0.1 supports one local filesystem video at a time, starts at time zero, transcodes to H.264/Opus, and offers fixed 720p or 1080p presets.
+- The Jellyfin item UUID is used as the Broadcast Box publisher token and viewer path. It is not a separate secret.
+- One local filesystem video is supported at a time. The publisher transcodes to H.264/Opus at 30 fps with fixed 720p or 1080p presets. Pause keeps the publisher and its network connection running; it is not a low-CPU mode.
 - It does not yet support queues, subtitles, HDR/tone mapping, remote media, live TV, or hardware encoder profiles.
 
 Do not commit Jellyfin configuration, Broadcast Box tokens, or generated plugin artifacts.

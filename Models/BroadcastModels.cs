@@ -49,7 +49,7 @@ public enum BroadcastSessionStatus
     /// <summary>FFmpeg is publishing.</summary>
     Running,
 
-    /// <summary>FFmpeg input is paused.</summary>
+    /// <summary>The source position is held while FFmpeg publishes a still frame and silence.</summary>
     Paused,
 
     /// <summary>FFmpeg is being stopped.</summary>

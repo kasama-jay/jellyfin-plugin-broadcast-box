@@ -4,6 +4,7 @@
   const log = (...args) => console.info('[Broadcast Box]', ...args);
   const params = () => new URLSearchParams((location.hash.split('?')[1] || ''));
   const itemId = () => params().get('id');
+  let refreshGeneration = 0;
   const request = (type, path, data) => ApiClient.fetch({ type, url: ApiClient.getUrl(path), data: data && JSON.stringify(data), contentType: 'application/json' })
     .then(result => result && typeof result.json === 'function' ? result.json() : result);
 
@@ -37,20 +38,62 @@
       page = document.createElement('div');
       page.id = 'broadcastBoxControlPage';
       page.className = 'page libraryPage';
-      page.innerHTML = `<div class="padded pageContainer"><h1>Broadcast</h1><p>Item: <code>${id}</code></p><p id="broadcastBoxLink"></p><button is="emby-button" id="broadcastBoxPlay" class="raised button-submit">Play</button> <button is="emby-button" id="broadcastBoxPause" class="raised">Pause</button> <button is="emby-button" id="broadcastBoxStop" class="raised button-cancel">Stop</button><pre id="broadcastBoxStatus"></pre></div>`;
+      page.innerHTML = '<div class="padded pageContainer"><h1>Broadcast</h1><p>Item: <code></code></p><p id="broadcastBoxLink" hidden>Watch: <a target="_blank" rel="noopener noreferrer"></a></p><button is="emby-button" id="broadcastBoxPlay" class="raised button-submit">Play</button> <button is="emby-button" id="broadcastBoxPause" class="raised" disabled>Pause</button> <button is="emby-button" id="broadcastBoxStop" class="raised button-cancel">Stop</button><pre id="broadcastBoxStatus"></pre></div>';
+      page.querySelector('code').textContent = id;
       detail.parentElement.appendChild(page);
       page.querySelector('#broadcastBoxPlay').onclick = () => ApiClient.getPluginConfiguration('b4d3d127-a4cb-4d11-aab9-8b29fe6b74f4').then(config => request('POST', 'BroadcastBox/session', { itemId: id, preset: config.DefaultPreset ?? 1 })).then(refresh).catch(showError);
-      page.querySelector('#broadcastBoxPause').onclick = () => request('POST', `BroadcastBox/items/${id}/pause`).then(refresh).catch(showError);
+      const pause = page.querySelector('#broadcastBoxPause');
+      pause.onclick = async () => {
+        pause.disabled = true;
+        page.dataset.pausePending = 'true';
+        try {
+          await request('POST', `BroadcastBox/items/${id}/pause`);
+        } catch (error) {
+          showError(error);
+        } finally {
+          delete page.dataset.pausePending;
+          pause.disabled = false;
+        }
+        await refresh().catch(showError);
+      };
       page.querySelector('#broadcastBoxStop').onclick = () => request('DELETE', 'BroadcastBox/session').then(refresh).catch(showError);
+      refresh().catch(showError);
     }
     detail.style.display = 'none'; page.style.display = '';
-    refresh(); return true;
+    return true;
   }
-  function showError(error) { document.querySelector('#broadcastBoxStatus').textContent = error.message || String(error); }
-  function refresh() { request('GET', 'BroadcastBox/session').then(session => { const status=document.querySelector('#broadcastBoxStatus'); if (status) status.textContent=JSON.stringify(session,null,2); const link=document.querySelector('#broadcastBoxLink'); if(link && session.viewerUrl) link.innerHTML=`Watch: <a target="_blank" href="${session.viewerUrl}">${session.viewerUrl}</a>`; }).catch(showError); }
+
+  function showError(error) {
+    const status = document.querySelector('#broadcastBoxStatus');
+    if (status) status.textContent = error.message || String(error);
+  }
+
+  async function refresh() {
+    const page = document.querySelector('#broadcastBoxControlPage');
+    if (!page || page.dataset.pausePending) return;
+    const generation = ++refreshGeneration;
+    const session = await request('GET', 'BroadcastBox/session');
+    if (!page.isConnected || page.dataset.pausePending || generation !== refreshGeneration) return;
+    page.querySelector('#broadcastBoxStatus').textContent = JSON.stringify(session, null, 2);
+    const state = session.Status ?? session.status;
+    const currentItem = (session.ItemId ?? session.itemId ?? '').replaceAll('-', '').toLowerCase();
+    const pause = page.querySelector('#broadcastBoxPause');
+    const paused = state === 'Paused';
+    pause.textContent = paused ? 'Resume' : 'Pause';
+    pause.disabled = currentItem !== itemId()?.replaceAll('-', '').toLowerCase() || !(paused || state === 'Running');
+    const link = page.querySelector('#broadcastBoxLink');
+    const url = session.ViewerUrl ?? session.viewerUrl;
+    link.hidden = !url;
+    if (url) {
+      const anchor = link.querySelector('a');
+      anchor.href = url;
+      anchor.textContent = url;
+    }
+  }
   document.addEventListener('click', event => { if (event.target.closest('.btnMoreCommands')) setTimeout(addMenuItem, 150); });
   const observer = new MutationObserver(() => { addMenuItem(); renderControl(); });
   observer.observe(document.documentElement, { childList: true, subtree: true });
+  setInterval(() => { if (!document.hidden) refresh().catch(showError); }, 2000);
   window.addEventListener('hashchange', () => { document.querySelector('#broadcastBoxControlPage')?.remove(); const detail=document.querySelector('#itemDetailPage'); if(detail) detail.style.display=''; renderControl(); });
   log('Web integration loaded');
 })();

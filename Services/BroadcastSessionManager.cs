@@ -6,6 +6,7 @@ using Jellyfin.Plugin.BroadcastBox.Models;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.BroadcastBox.Services;
@@ -31,9 +32,14 @@ public sealed class BroadcastSessionManager : IDisposable
     private readonly ILogger<BroadcastSessionManager> _logger;
     private readonly ILibraryManager _libraryManager;
     private readonly IMediaEncoder _mediaEncoder;
+    private readonly IMediaSourceManager _mediaSourceManager;
     private readonly ConcurrentQueue<string> _diagnostics = new();
     private readonly SemaphoreSlim _sessionLock = new(1, 1);
     private Process? _process;
+    private int _publisherPid;
+    private BroadcastMediaFeed? _feed;
+    private CancellationTokenSource? _feedCancellation;
+    private Task? _completion;
     private BroadcastSessionStatus _status = BroadcastSessionStatus.Stopped;
     private DateTimeOffset? _startedAt;
     private Guid? _itemId;
@@ -46,21 +52,24 @@ public sealed class BroadcastSessionManager : IDisposable
         FfmpegCapabilityProbe capabilityProbe,
         ILogger<BroadcastSessionManager> logger,
         ILibraryManager libraryManager,
-        IMediaEncoder mediaEncoder)
+        IMediaEncoder mediaEncoder,
+        IMediaSourceManager mediaSourceManager)
     {
         _capabilityProbe = capabilityProbe;
         _logger = logger;
         _libraryManager = libraryManager;
         _mediaEncoder = mediaEncoder;
+        _mediaSourceManager = mediaSourceManager;
     }
 
     /// <summary>Gets a safe snapshot of the current session.</summary>
     public BroadcastSessionSnapshot GetSnapshot()
     {
         var configuration = Plugin.Instance?.Configuration;
+        var pid = Volatile.Read(ref _publisherPid);
         return new BroadcastSessionSnapshot(
             _status,
-            _process is { HasExited: false } ? _process.Id : null,
+            pid == 0 ? null : pid,
             _startedAt,
             _itemId,
             _itemName,
@@ -77,7 +86,7 @@ public sealed class BroadcastSessionManager : IDisposable
         await _sessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_process is { HasExited: false })
+            if (_process is not null)
             {
                 throw new InvalidOperationException("A Broadcast Box session is already active.");
             }
@@ -97,15 +106,22 @@ public sealed class BroadcastSessionManager : IDisposable
                 throw new ArgumentException("Only readable, filesystem-backed videos are supported.", nameof(request));
             }
 
+            var (width, height, videoBitrate) = request.Preset switch
+            {
+                BroadcastQualityPreset.Hd720 => (1280, 720, "2500k"),
+                _ => (1920, 1080, "5000k"),
+            };
+            var token = video.Id.ToString("N", CultureInfo.InvariantCulture);
+            var hasAudio = _mediaSourceManager.GetMediaStreams(video.Id).Any(stream => stream.Type == MediaStreamType.Audio);
+            var feed = new BroadcastMediaFeed(_mediaEncoder.EncoderPath, video.Path, width, height, hasAudio,
+                line => AddDiagnostic(Redact(line, token, configuration.WhipUrl)));
             ResetSession(video);
             _status = BroadcastSessionStatus.Starting;
             LogPublisherStarting(_logger, video.Id, request.Preset, null);
             var process = new Process
             {
-                StartInfo = CreateStartInfo(_mediaEncoder.EncoderPath, video.Path, video.Id, request.Preset, configuration),
-                EnableRaisingEvents = true,
+                StartInfo = CreateStartInfo(_mediaEncoder.EncoderPath, token, videoBitrate, configuration),
             };
-            process.Exited += (_, _) => _ = ObserveExitAsync(process);
 
             try
             {
@@ -123,9 +139,14 @@ public sealed class BroadcastSessionManager : IDisposable
             }
 
             _process = process;
+            Volatile.Write(ref _publisherPid, process.Id);
             _startedAt = DateTimeOffset.UtcNow;
             _status = BroadcastSessionStatus.Running;
-            _ = CollectDiagnosticsAsync(process, video.Id.ToString("N", CultureInfo.InvariantCulture));
+            _feed = feed;
+            _feedCancellation = new CancellationTokenSource();
+            var diagnostics = CollectDiagnosticsAsync(process, token, configuration.WhipUrl);
+            var feedTask = feed.RunAsync(process.StandardInput.BaseStream, _feedCancellation.Token);
+            _completion = ObserveExitAsync(process, feedTask, diagnostics, _feedCancellation);
             return GetSnapshot();
         }
         finally
@@ -140,14 +161,14 @@ public sealed class BroadcastSessionManager : IDisposable
         await _sessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_process is null || _process.HasExited || _itemId != itemId)
+            if (_process is null || _process.HasExited || _feed is null || _itemId != itemId
+                || _status is not (BroadcastSessionStatus.Running or BroadcastSessionStatus.Paused))
             {
                 throw new InvalidOperationException("No active broadcast exists for this item.");
             }
 
-            await _process.StandardInput.WriteLineAsync("p").ConfigureAwait(false);
-            await _process.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
-            _status = _status == BroadcastSessionStatus.Paused ? BroadcastSessionStatus.Running : BroadcastSessionStatus.Paused;
+            _feed.Paused = !_feed.Paused;
+            _status = _feed.Paused ? BroadcastSessionStatus.Paused : BroadcastSessionStatus.Running;
             return GetSnapshot();
         }
         finally
@@ -160,27 +181,28 @@ public sealed class BroadcastSessionManager : IDisposable
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         await _sessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var completion = _completion;
         try
         {
-            if (_process is null || _process.HasExited)
+            if (_process is null)
             {
                 _status = BroadcastSessionStatus.Stopped;
+                _failure = null;
                 return;
             }
 
             _stopRequested = true;
             _status = BroadcastSessionStatus.Stopping;
             LogStoppingPublisher(_logger, _process.Id, null);
-            await _process.StandardInput.WriteLineAsync("q").ConfigureAwait(false);
-            await _process.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await _feedCancellation!.CancelAsync().ConfigureAwait(false);
 
-            var exitTask = _process.WaitForExitAsync(cancellationToken);
-            if (await Task.WhenAny(exitTask, Task.Delay(TimeSpan.FromSeconds(10), cancellationToken)).ConfigureAwait(false) != exitTask)
+            // Once stop begins, finish cleanup even if the caller disconnects.
+            var exitTask = _process.WaitForExitAsync(CancellationToken.None);
+            if (await Task.WhenAny(exitTask, Task.Delay(TimeSpan.FromSeconds(10), CancellationToken.None)).ConfigureAwait(false) != exitTask
+                && !_process.HasExited)
             {
                 _process.Kill(entireProcessTree: true);
             }
-
-            await exitTask.ConfigureAwait(false);
         }
         catch (InvalidOperationException)
         {
@@ -190,40 +212,46 @@ public sealed class BroadcastSessionManager : IDisposable
         {
             _sessionLock.Release();
         }
+
+        await completion!.ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        _process?.Dispose();
+        StopAsync(CancellationToken.None).GetAwaiter().GetResult();
+        _completion?.GetAwaiter().GetResult();
         _sessionLock.Dispose();
         GC.SuppressFinalize(this);
     }
 
-    private async Task ObserveExitAsync(Process process)
+    private async Task ObserveExitAsync(Process process, Task<string?> feed, Task diagnostics, CancellationTokenSource feedCancellation)
     {
+        await process.WaitForExitAsync().ConfigureAwait(false);
+        await feedCancellation.CancelAsync().ConfigureAwait(false);
+        string? failure;
+        try
+        {
+            failure = await feed.ConfigureAwait(false);
+            await diagnostics.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            failure = "The media feed or its diagnostics stopped unexpectedly.";
+        }
+
         await _sessionLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (!ReferenceEquals(process, _process))
-            {
-                return;
-            }
-
             var exitCode = process.ExitCode;
             LogPublisherExited(_logger, process.Id, exitCode, null);
-            if (_stopRequested)
-            {
-                _status = BroadcastSessionStatus.Stopped;
-                _failure = null;
-            }
-            else
-            {
-                _status = BroadcastSessionStatus.Failed;
-                _failure = $"FFmpeg exited with code {exitCode}.";
-            }
-
+            _failure = _stopRequested ? null : failure ?? (exitCode == 0 ? null : $"FFmpeg exited with code {exitCode}.");
+            _status = _failure is null ? BroadcastSessionStatus.Stopped : BroadcastSessionStatus.Failed;
+            Volatile.Write(ref _publisherPid, 0);
             _process = null;
+            _feed = null;
+            _feedCancellation = null;
+            feedCancellation.Dispose();
             process.Dispose();
         }
         finally
@@ -232,26 +260,20 @@ public sealed class BroadcastSessionManager : IDisposable
         }
     }
 
-    private async Task CollectDiagnosticsAsync(Process process, string token)
+    private async Task CollectDiagnosticsAsync(Process process, string token, string whipUrl)
     {
         while (await process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } line)
         {
-            AddDiagnostic(Redact(line, token));
+            AddDiagnostic(Redact(line, token, whipUrl));
         }
     }
 
     private static ProcessStartInfo CreateStartInfo(
         string executable,
-        string inputPath,
-        Guid itemId,
-        BroadcastQualityPreset preset,
+        string token,
+        string videoBitrate,
         PluginConfiguration configuration)
     {
-        var (width, height, videoBitrate) = preset switch
-        {
-            BroadcastQualityPreset.Hd720 => (1280, 720, "2500k"),
-            _ => (1920, 1080, "5000k"),
-        };
         var startInfo = new ProcessStartInfo(executable)
         {
             CreateNoWindow = true,
@@ -261,13 +283,12 @@ public sealed class BroadcastSessionManager : IDisposable
         };
         var arguments = new[]
         {
-            "-hide_banner", "-re", "-i", inputPath,
-            "-map", "0:v:0", "-map", "0:a:0?",
+            "-hide_banner", "-nostdin", "-f", "matroska", "-probesize", "32", "-analyzeduration", "1", "-i", "pipe:0",
+            "-map", "0:v:0", "-map", "0:a:0",
             "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-            "-vf", $"scale=w={width}:h={height}:force_original_aspect_ratio=decrease",
             "-preset", "veryfast", "-tune", "zerolatency", "-bf", "0", "-g", "48", "-b:v", videoBitrate,
             "-c:a", "libopus", "-ar", "48000", "-ac", "2", "-b:a", "128k",
-            "-f", "whip", "-authorization", itemId.ToString("N", CultureInfo.InvariantCulture), configuration.WhipUrl,
+            "-f", "whip", "-authorization", token, configuration.WhipUrl,
         };
         foreach (var argument in arguments)
         {
@@ -315,8 +336,8 @@ public sealed class BroadcastSessionManager : IDisposable
         return _itemId is null ? null : new Uri(baseUri, _itemId.Value.ToString("N", CultureInfo.InvariantCulture)).ToString();
     }
 
-    private static string Redact(string value, string token)
-        => string.IsNullOrEmpty(token) ? value : value.Replace(token, "[REDACTED]", StringComparison.Ordinal);
+    private static string Redact(string value, string token, string whipUrl)
+        => value.Replace(whipUrl, "[WHIP URL]", StringComparison.Ordinal).Replace(token, "[REDACTED]", StringComparison.Ordinal);
 
     private void AddDiagnostic(string line)
     {
