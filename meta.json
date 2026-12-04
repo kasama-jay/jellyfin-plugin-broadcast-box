@@ -1,14 +1,14 @@
 {
   "category": "General",
-  "changelog": "Pause and resume the source while keeping the WHIP publisher connected.",
+  "changelog": "Burn the selected Jellyfin Item view text subtitle into the broadcast.",
   "description": "Publish selected local Jellyfin media to Broadcast Box via FFmpeg WHIP.",
   "guid": "b4d3d127-a4cb-4d11-aab9-8b29fe6b74f4",
   "name": "Broadcast Box",
   "overview": "Publish Jellyfin media to Broadcast Box over WHIP.",
   "owner": "kasama-jay",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-12-04T21:48:00Z",
-  "version": "0.0.6.0",
+  "timestamp": "2026-12-04T22:04:06Z",
+  "version": "0.0.7.0",
   "status": 0,
   "autoUpdate": false,
   "assemblies": [
