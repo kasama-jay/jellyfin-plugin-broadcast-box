@@ -101,20 +101,28 @@ public sealed class BroadcastSessionManager : IDisposable
 
             var video = _libraryManager.GetItemById<Video>(request.ItemId)
                 ?? throw new ArgumentException("The selected video was not found.", nameof(request));
-            if (string.IsNullOrWhiteSpace(video.Path) || !File.Exists(video.Path))
+            var source = request.MediaSourceId is Guid sourceId
+                ? _mediaSourceManager.GetStaticMediaSources(video, enablePathSubstitution: false)
+                    .FirstOrDefault(candidate => Guid.TryParse(candidate.Id, out var candidateId) && candidateId == sourceId)
+                    ?? throw new ArgumentException("The selected media version does not belong to this item.", nameof(request))
+                : null;
+            var inputPath = source is null ? video.Path : source.Path;
+            if (string.IsNullOrWhiteSpace(inputPath) || !Path.IsPathFullyQualified(inputPath) || !File.Exists(inputPath))
             {
                 throw new ArgumentException("Only readable, filesystem-backed videos are supported.", nameof(request));
             }
 
+            var streams = source?.MediaStreams ?? _mediaSourceManager.GetMediaStreams(video.Id);
+            var subtitle = await ResolveSubtitleAsync(request.SubtitleStreamIndex, streams, inputPath, cancellationToken).ConfigureAwait(false);
             var (width, height, videoBitrate) = request.Preset switch
             {
                 BroadcastQualityPreset.Hd720 => (1280, 720, "2500k"),
                 _ => (1920, 1080, "5000k"),
             };
             var token = video.Id.ToString("N", CultureInfo.InvariantCulture);
-            var hasAudio = _mediaSourceManager.GetMediaStreams(video.Id).Any(stream => stream.Type == MediaStreamType.Audio);
-            var feed = new BroadcastMediaFeed(_mediaEncoder.EncoderPath, video.Path, width, height, hasAudio,
-                line => AddDiagnostic(Redact(line, token, configuration.WhipUrl)));
+            var hasAudio = streams.Any(stream => stream.Type == MediaStreamType.Audio);
+            var feed = new BroadcastMediaFeed(_mediaEncoder.EncoderPath, inputPath, width, height, hasAudio,
+                line => AddDiagnostic(Redact(line, token, configuration.WhipUrl)), subtitle);
             ResetSession(video);
             _status = BroadcastSessionStatus.Starting;
             LogPublisherStarting(_logger, video.Id, request.Preset, null);
@@ -153,6 +161,40 @@ public sealed class BroadcastSessionManager : IDisposable
         {
             _sessionLock.Release();
         }
+    }
+
+    private async Task<TextSubtitleBurnIn?> ResolveSubtitleAsync(int? streamIndex, IEnumerable<MediaStream> streams,
+        string inputPath, CancellationToken cancellationToken)
+    {
+        if (streamIndex is null or -1)
+        {
+            return null;
+        }
+
+        var subtitles = streams.Where(stream => stream.Type == MediaStreamType.Subtitle).ToArray();
+        var subtitle = subtitles.FirstOrDefault(stream => stream.Index == streamIndex)
+            ?? throw new ArgumentException("The selected subtitle does not belong to the selected media version.", nameof(streamIndex));
+        if (!subtitle.IsTextSubtitleStream)
+        {
+            throw new ArgumentException("Broadcasts currently support text subtitles only. Choose a text track or turn subtitles off.", nameof(streamIndex));
+        }
+
+        if (subtitle.IsExternal)
+        {
+            if (subtitle.IsExternalUrl == true || string.IsNullOrEmpty(subtitle.Path)
+                || !Path.IsPathFullyQualified(subtitle.Path) || !File.Exists(subtitle.Path))
+            {
+                throw new ArgumentException("The selected external subtitle is not a readable local file.", nameof(streamIndex));
+            }
+
+            return new TextSubtitleBurnIn(subtitle.Path);
+        }
+
+        // FFmpeg subtitles=si counts only embedded subtitle streams, not Jellyfin's absolute
+        // stream indices, which also count video, audio, attachments, and external tracks.
+        var ordinal = subtitles.Count(stream => !stream.IsExternal && stream.Index < subtitle.Index);
+        var start = await TextSubtitleBurnIn.ProbeSourceStartAsync(_mediaEncoder.ProbePath, inputPath, cancellationToken).ConfigureAwait(false);
+        return new TextSubtitleBurnIn(inputPath, ordinal, start);
     }
 
     /// <summary>Pauses or resumes the active FFmpeg publisher.</summary>

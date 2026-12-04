@@ -11,7 +11,11 @@ public enum BroadcastQualityPreset
 }
 
 /// <summary>Request to start publishing a library item.</summary>
-public sealed record StartBroadcastRequest(Guid ItemId, BroadcastQualityPreset Preset = BroadcastQualityPreset.Hd1080);
+public sealed record StartBroadcastRequest(
+    Guid ItemId,
+    BroadcastQualityPreset Preset = BroadcastQualityPreset.Hd1080,
+    Guid? MediaSourceId = null,
+    int? SubtitleStreamIndex = null);
 
 /// <summary>FFmpeg features required to publish to Broadcast Box.</summary>
 public sealed record FfmpegCapabilities(

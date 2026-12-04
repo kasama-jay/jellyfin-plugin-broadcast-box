@@ -6,12 +6,18 @@
   const itemId = () => params().get('id');
   let refreshGeneration = 0;
   const request = (type, path, data) => ApiClient.fetch({ type, url: ApiClient.getUrl(path), data: data && JSON.stringify(data), contentType: 'application/json' })
-    .then(result => result && typeof result.json === 'function' ? result.json() : result);
+    .then(result => result?.status !== 204 && typeof result?.json === 'function' ? result.json() : result);
 
   function openControl() {
     const id = itemId();
     if (!id) return;
-    location.hash = `#/details?id=${encodeURIComponent(id)}&serverId=${encodeURIComponent(params().get('serverId') || '')}&broadcastBox=true`;
+    const detail = document.querySelector('#itemDetailPage:not(.hide)');
+    const mediaSourceId = detail?.querySelector('.selectSource')?.value;
+    const subtitleStreamIndex = detail?.querySelector('.selectSubtitles')?.value;
+    const route = new URLSearchParams({ id, serverId: params().get('serverId') || '', broadcastBox: 'true' });
+    if (mediaSourceId) route.set('mediaSourceId', mediaSourceId);
+    if (subtitleStreamIndex) route.set('subtitleStreamIndex', subtitleStreamIndex);
+    location.hash = `#/details?${route}`;
   }
 
   function addMenuItem() {
@@ -38,12 +44,27 @@
       page = document.createElement('div');
       page.id = 'broadcastBoxControlPage';
       page.className = 'page libraryPage';
-      page.innerHTML = '<div class="padded pageContainer"><h1>Broadcast</h1><p>Item: <code></code></p><p id="broadcastBoxLink" hidden>Watch: <a target="_blank" rel="noopener noreferrer"></a></p><button is="emby-button" id="broadcastBoxPlay" class="raised button-submit">Play</button> <button is="emby-button" id="broadcastBoxPause" class="raised" disabled>Pause</button> <button is="emby-button" id="broadcastBoxStop" class="raised button-cancel">Stop</button><pre id="broadcastBoxStatus"></pre></div>';
+      page.innerHTML = '<div class="padded pageContainer"><h1>Broadcast</h1><p>Item: <code></code></p><p id="broadcastBoxLink" hidden>Watch: <a target="_blank" rel="noopener noreferrer"></a></p><button is="emby-button" id="broadcastBoxPlay" class="raised button-submit">Play</button> <button is="emby-button" id="broadcastBoxPause" class="raised" disabled>Pause</button> <button is="emby-button" id="broadcastBoxStop" class="raised button-cancel">Stop</button><p id="broadcastBoxError" role="alert"></p><pre id="broadcastBoxStatus"></pre></div>';
       page.querySelector('code').textContent = id;
       detail.parentElement.appendChild(page);
-      page.querySelector('#broadcastBoxPlay').onclick = () => ApiClient.getPluginConfiguration('b4d3d127-a4cb-4d11-aab9-8b29fe6b74f4').then(config => request('POST', 'BroadcastBox/session', { itemId: id, preset: config.DefaultPreset ?? 1 })).then(refresh).catch(showError);
+      const selection = params();
+      const mediaSourceId = selection.get('mediaSourceId');
+      const subtitle = selection.get('subtitleStreamIndex');
+      const subtitleStreamIndex = subtitle === null ? null : Number(subtitle);
+      const clearError = () => { page.querySelector('#broadcastBoxError').textContent = ''; };
+      page.querySelector('#broadcastBoxPlay').onclick = async () => {
+        clearError();
+        try {
+          const config = await ApiClient.getPluginConfiguration('b4d3d127-a4cb-4d11-aab9-8b29fe6b74f4');
+          await request('POST', 'BroadcastBox/session', { itemId: id, preset: config.DefaultPreset ?? 1, mediaSourceId, subtitleStreamIndex });
+          await refresh();
+        } catch (error) {
+          await showError(error);
+        }
+      };
       const pause = page.querySelector('#broadcastBoxPause');
       pause.onclick = async () => {
+        clearError();
         pause.disabled = true;
         page.dataset.pausePending = 'true';
         try {
@@ -56,16 +77,23 @@
         }
         await refresh().catch(showError);
       };
-      page.querySelector('#broadcastBoxStop').onclick = () => request('DELETE', 'BroadcastBox/session').then(refresh).catch(showError);
+      page.querySelector('#broadcastBoxStop').onclick = () => {
+        clearError();
+        return request('DELETE', 'BroadcastBox/session').then(refresh).catch(showError);
+      };
       refresh().catch(showError);
     }
     detail.style.display = 'none'; page.style.display = '';
     return true;
   }
 
-  function showError(error) {
-    const status = document.querySelector('#broadcastBoxStatus');
-    if (status) status.textContent = error.message || String(error);
+  async function showError(error) {
+    const alert = document.querySelector('#broadcastBoxError');
+    if (!alert) return;
+    const response = error?.response || error;
+    let problem;
+    try { problem = await response?.json?.(); } catch { /* Not a JSON API error. */ }
+    alert.textContent = problem?.detail || problem?.Detail || error?.message || response?.statusText || String(error);
   }
 
   async function refresh() {

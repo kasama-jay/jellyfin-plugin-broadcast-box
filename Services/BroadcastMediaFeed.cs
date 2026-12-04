@@ -12,7 +12,8 @@ internal sealed class BroadcastMediaFeed(
     int width,
     int height,
     bool hasAudio,
-    Action<string> diagnostic)
+    Action<string> diagnostic,
+    TextSubtitleBurnIn? subtitle = null)
 {
     private volatile bool _paused;
 
@@ -27,6 +28,11 @@ internal sealed class BroadcastMediaFeed(
         // Fit the display aspect ratio (including anamorphic input) into an even-sized square-pixel canvas.
         var scale = FormattableString.Invariant($"scale='max(2,trunc(min({width},{height}*dar)/2)*2)':'max(2,trunc(min({height},{width}/dar)/2)*2)'");
         var filter = FormattableString.Invariant($"fps={RawMediaMuxer.FramesPerSecond}:start_time=0,{scale},setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p");
+        if (subtitle is not null)
+        {
+            filter += ',' + subtitle.CreateFilter();
+        }
+
         using var video = CreateDecoder(
             "-map", "0:v:0", "-filter_threads", "2", "-vf", filter,
             "-c:v", "rawvideo", "-threads:v", "1", "-f", "rawvideo", "pipe:1");

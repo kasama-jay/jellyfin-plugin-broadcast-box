@@ -54,6 +54,36 @@ try
     Check(stopped.Audio.All(hash => hash == silentHash), "video-only input was not silent");
     Console.WriteLine("PASS: held frame and silence, continuous timestamps, exact source resume, and stop while paused.");
 
+    // Include both levels of FFmpeg filter escaping and a nonzero embedded source clock.
+    var trickyName = OperatingSystem.IsWindows() ? "text [2], 'alt';.srt" : "text [2], 'alt';:\\.srt";
+    var external = Path.Combine(directory.FullName, trickyName);
+    var other = Path.Combine(directory.FullName, "other.srt");
+    await File.WriteAllTextAsync(external, "1\n00:00:00,200 --> 00:00:00,650\nSelected caption\n");
+    await File.WriteAllTextAsync(other, "1\n00:00:00,200 --> 00:00:00,650\nDifferent caption\n");
+    var embedded = Path.Combine(directory.FullName, Path.ChangeExtension(trickyName, "mkv"));
+    using (var mux = Start("-hide_banner", "-loglevel", "error", "-i", fixture, "-i", other, "-i", external,
+        "-map", "0:v", "-map", "0:a", "-map", "1:s", "-map", "2:s", "-c", "copy", "-output_ts_offset", "5", embedded))
+    {
+        await mux.WaitForExitAsync();
+        Check(mux.ExitCode == 0, "failed to create embedded subtitle fixture");
+    }
+
+    var ffprobe = args.Length > 1 ? args[1] : "ffprobe";
+    var start = await TextSubtitleBurnIn.ProbeSourceStartAsync(ffprobe, embedded, CancellationToken.None);
+    Check(start == 5, "the embedded subtitle fixture should start at 5 seconds");
+    var sidecar = await RunAsync(fixture, hasAudio: true, (_, _, _) => { }, new TextSubtitleBurnIn(external));
+    var selected = await RunAsync(embedded, hasAudio: true, (feed, _, count) =>
+    {
+        if (count == pauseAfter) feed.Paused = true;
+        if (count == pauseAfter + pausedFrames) feed.Paused = false;
+    }, new TextSubtitleBurnIn(embedded, 1, start));
+    Check(sidecar.Video[0] == baseline.Video[0] && sidecar.Video[^1] == baseline.Video[^1], "subtitle appeared outside its cue");
+    Check(sidecar.Video[pauseAfter - 1] != baseline.Video[pauseAfter - 1], "selected sidecar caption was not burned in");
+    Check(WithoutPause(selected.Video).SequenceEqual(sidecar.Video), "embedded track selection or cue timing differed from the sidecar");
+    Check(selected.Video.Skip(pauseAfter).Take(pausedFrames).All(hash => hash == sidecar.Video[pauseAfter - 1]),
+        "the embedded caption did not stay frozen with the frame");
+    Console.WriteLine("PASS: selected embedded and sidecar text tracks burn in at the right time and freeze with the video.");
+
     static IEnumerable<string> WithoutPause(string[] hashes) => hashes.Take(pauseAfter).Concat(hashes.Skip(pauseAfter + pausedFrames));
 }
 finally
@@ -85,13 +115,14 @@ static void Check(bool passed, string message)
     }
 }
 
-async Task<(string[] Video, string[] Audio)> RunAsync(string fixture, bool hasAudio, Action<BroadcastMediaFeed, CancellationTokenSource, int> onFrame)
+async Task<(string[] Video, string[] Audio)> RunAsync(string fixture, bool hasAudio,
+    Action<BroadcastMediaFeed, CancellationTokenSource, int> onFrame, TextSubtitleBurnIn? subtitle = null)
 {
     using var sink = Start("-hide_banner", "-loglevel", "warning", "-nostdin", "-f", "matroska", "-probesize", "32",
         "-analyzeduration", "1", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0", "-c:v", "rawvideo", "-threads:v", "1",
         "-af", "asetnsamples=n=1600:p=0", "-c:a", "pcm_s16le", "-f", "framehash", "pipe:1");
     using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-    var feed = new BroadcastMediaFeed(ffmpeg, fixture, 1280, 720, hasAudio, Console.Error.WriteLine);
+    var feed = new BroadcastMediaFeed(ffmpeg, fixture, 1280, 720, hasAudio, Console.Error.WriteLine, subtitle);
     var hashes = sink.StandardOutput.ReadToEndAsync();
     try
     {

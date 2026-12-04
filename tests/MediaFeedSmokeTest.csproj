@@ -9,5 +9,6 @@
   <ItemGroup>
     <Compile Include="../Services/BroadcastMediaFeed.cs" Link="BroadcastMediaFeed.cs" />
     <Compile Include="../Services/RawMediaMuxer.cs" Link="RawMediaMuxer.cs" />
+    <Compile Include="../Services/TextSubtitleBurnIn.cs" Link="TextSubtitleBurnIn.cs" />
   </ItemGroup>
 </Project>
